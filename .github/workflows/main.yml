@@ -1,0 +1,1376 @@
+name: Build Aira APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create Aira project files
+        run: |
+          mkdir -p aira_build
+          cd aira_build
+          mkdir -p app app/src/main app/src/main/java/com/aira/assistant app/src/main/res/values app/src/main/res/xml
+          cat > app/build.gradle.kts <<'AIRA_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.aira.assistant"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.aira.assistant"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              buildTypes { release { isMinifyEnabled = false } }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("com.squareup.okhttp3:okhttp:4.12.0")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+              implementation("androidx.core:core-ktx:1.13.1")
+          }
+          AIRA_EOF
+          cat > app/src/main/AndroidManifest.xml <<'AIRA_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.CALL_PHONE" />
+              <uses-permission android:name="android.permission.ANSWER_PHONE_CALLS" />
+              <uses-permission android:name="android.permission.SEND_SMS" />
+              <uses-permission android:name="android.permission.READ_CONTACTS" />
+              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+              <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+              <uses-permission android:name="android.permission.SET_ALARM" />
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+              <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
+
+              <application
+                  android:label="Aira"
+                  android:icon="@android:drawable/ic_btn_speak_now"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+
+                  <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".AiraService"
+                      android:exported="false"
+                      android:foregroundServiceType="microphone" />
+
+                  <service
+                      android:name=".AiraAccessibility"
+                      android:exported="true"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+
+                  <service
+                      android:name=".AiraNotifications"
+                      android:exported="true"
+                      android:label="Aira"
+                      android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.service.notification.NotificationListenerService" />
+                      </intent-filter>
+                  </service>
+
+                  <receiver android:name=".BootReceiver" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED" />
+                      </intent-filter>
+                  </receiver>
+              </application>
+          </manifest>
+          AIRA_EOF
+          cat > app/src/main/java/com/aira/assistant/Actions.kt <<'AIRA_EOF'
+          package com.aira.assistant
+
+          import android.Manifest
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.content.pm.PackageManager
+          import android.hardware.camera2.CameraCharacteristics
+          import android.hardware.camera2.CameraManager
+          import android.location.LocationManager
+          import android.media.AudioManager
+          import android.net.Uri
+          import android.os.BatteryManager
+          import android.os.Build
+          import android.provider.AlarmClock
+          import android.provider.ContactsContract
+          import android.telecom.TelecomManager
+          import android.telephony.SmsManager
+          import kotlinx.coroutines.delay
+          import org.json.JSONObject
+
+          /** Claude (ya Reflex) ke tools yahan asal kaam me badalte hain. */
+          object Actions {
+              suspend fun run(ctx: Context, name: String, a: JSONObject, settle: Boolean = true): String {
+                  val acc = AiraAccessibility.instance
+                  val starter: Context = acc ?: ctx
+                  val noAcc = "Accessibility service ON nahi hai. Settings me Aira ko ON karein."
+                  val result = when (name) {
+                      "open_app" -> acc?.openApp(a.getString("name")) ?: noAcc
+                      "read_screen" -> acc?.readScreen() ?: noAcc
+                      "tap_text" -> acc?.tapText(a.getString("text")) ?: noAcc
+                      "tap_screen" -> acc?.tapAt(a.getDouble("x"), a.getDouble("y"), a.optBoolean("double")) ?: noAcc
+                      "type_text" -> acc?.typeText(a.getString("text"), a.optBoolean("submit")) ?: noAcc
+                      "scroll" -> acc?.scroll(a.getString("direction")) ?: noAcc
+                      "system_action" -> acc?.system(a.getString("name")) ?: noAcc
+                      "call_contact" -> call(starter, ctx, a.getString("who"))
+                      "send_sms" -> sms(ctx, a.getString("who"), a.getString("text"))
+                      "whatsapp_send" -> whatsapp(starter, ctx, a.getString("who"), a.getString("text"))
+                      "answer_call" -> answer(ctx)
+                      "end_call" -> endCall(ctx)
+                      "set_alarm" -> alarm(starter, a)
+                      "set_timer" -> timer(starter, a.getInt("seconds"))
+                      "flashlight" -> torch(ctx, a.getBoolean("on"))
+                      "volume" -> volume(ctx, a)
+                      "open_url" -> view(starter, Uri.parse(a.getString("url")))
+                      "navigate" -> view(starter, Uri.parse("geo:0,0?q=" + Uri.encode(a.getString("place"))))
+                      "battery_status" -> battery(ctx)
+                      "get_location" -> location(ctx)
+                      "read_notifications" -> AiraNotifications.recent()
+                      "remember" -> { Memory.put(ctx, a.getString("key"), a.getString("value")); "Yaad kar liya" }
+                      else -> "Ye tool maujood nahi: $name"
+                  }
+                  if (settle) delay(1300) // screen badalne ka intezar
+                  return result
+              }
+
+              // ---- contacts / calls / sms ----
+              private fun lookup(ctx: Context, name: String): String? {
+                  ctx.contentResolver.query(
+                      ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                      arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER),
+                      "${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?",
+                      arrayOf("%$name%"), null
+                  )?.use { if (it.moveToFirst()) return it.getString(0) }
+                  return null
+              }
+
+              private fun numberFor(ctx: Context, who: String): String? =
+                  if (who.any { it.isDigit() } && who.none { it.isLetter() }) who else lookup(ctx, who)
+
+              private fun call(starter: Context, ctx: Context, who: String): String {
+                  val n = numberFor(ctx, who) ?: return "Contact nahi mila: $who"
+                  starter.startActivity(
+                      Intent(Intent.ACTION_CALL, Uri.parse("tel:" + Uri.encode(n))).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  )
+                  return "Call ho rahi hai: $n"
+              }
+
+              @Suppress("DEPRECATION")
+              private fun sms(ctx: Context, who: String, text: String): String {
+                  val n = numberFor(ctx, who) ?: return "Contact nahi mila: $who"
+                  SmsManager.getDefault().sendTextMessage(n, null, text, null, null)
+                  return "SMS bhej diya"
+              }
+
+              /** wa.me link se chat kholti hai (text pehle se likha hota hai) phir Send dabati hai. Pakistan code 92 maan leti hai. */
+              private suspend fun whatsapp(starter: Context, ctx: Context, who: String, text: String): String {
+                  val raw = numberFor(ctx, who) ?: return "Contact nahi mila: $who"
+                  var n = raw.filter { it.isDigit() || it == '+' }
+                  n = when {
+                      n.startsWith("+") -> n.substring(1)
+                      n.startsWith("00") -> n.substring(2)
+                      n.startsWith("0") -> "92" + n.substring(1)
+                      else -> n
+                  }
+                  val uri = Uri.parse("https://wa.me/$n?text=" + Uri.encode(text))
+                  try {
+                      starter.startActivity(Intent(Intent.ACTION_VIEW, uri).setPackage("com.whatsapp").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                  } catch (_: Exception) {
+                      starter.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                  }
+                  delay(2500)
+                  val r = AiraAccessibility.instance?.tapText("Send")
+                  return if (r?.contains("dab gaya") == true) "WhatsApp message bhej diya"
+                  else "WhatsApp chat khul gayi magar Send nahi dab saka"
+              }
+
+              private fun answer(ctx: Context): String = try {
+                  (ctx.getSystemService(Context.TELECOM_SERVICE) as TelecomManager).acceptRingingCall(); "Call utha li"
+              } catch (e: SecurityException) { "Phone permission nahi mili" }
+
+              private fun endCall(ctx: Context): String = try {
+                  if (Build.VERSION.SDK_INT >= 28) {
+                      (ctx.getSystemService(Context.TELECOM_SERVICE) as TelecomManager).endCall(); "Call band kar di"
+                  } else "Is Android par call band nahi ho sakti"
+              } catch (e: SecurityException) { "Phone permission nahi mili" }
+
+              // ---- device ----
+              private fun view(starter: Context, uri: Uri): String {
+                  starter.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                  return "Khol diya"
+              }
+
+              private fun alarm(starter: Context, a: JSONObject): String {
+                  starter.startActivity(
+                      Intent(AlarmClock.ACTION_SET_ALARM)
+                          .putExtra(AlarmClock.EXTRA_HOUR, a.getInt("hour"))
+                          .putExtra(AlarmClock.EXTRA_MINUTES, a.optInt("minute", 0))
+                          .putExtra(AlarmClock.EXTRA_MESSAGE, a.optString("label", "Aira"))
+                          .putExtra(AlarmClock.EXTRA_SKIP_UI, true).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  )
+                  return "Alarm laga diya"
+              }
+
+              private fun timer(starter: Context, sec: Int): String {
+                  starter.startActivity(
+                      Intent(AlarmClock.ACTION_SET_TIMER).putExtra(AlarmClock.EXTRA_LENGTH, sec)
+                          .putExtra(AlarmClock.EXTRA_SKIP_UI, true).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  )
+                  return "Timer laga diya"
+              }
+
+              private fun torch(ctx: Context, on: Boolean): String {
+                  val cm = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                  val id = cm.cameraIdList.firstOrNull {
+                      cm.getCameraCharacteristics(it).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                  } ?: return "Flash nahi mila"
+                  cm.setTorchMode(id, on)
+                  return if (on) "Torch on" else "Torch off"
+              }
+
+              private fun volume(ctx: Context, a: JSONObject): String {
+                  val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                  val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                  if (a.has("level")) {
+                      am.setStreamVolume(AudioManager.STREAM_MUSIC, a.getInt("level").coerceIn(0, 100) * max / 100, 0)
+                  } else {
+                      val dir = if (a.optString("direction") == "down") AudioManager.ADJUST_LOWER else AudioManager.ADJUST_RAISE
+                      repeat(3) { am.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, 0) }
+                  }
+                  return "Volume ab ${am.getStreamVolume(AudioManager.STREAM_MUSIC) * 100 / max} percent"
+              }
+
+              private fun battery(ctx: Context): String {
+                  val i = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                  val lvl = i?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+                  val scale = i?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+                  val st = i?.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+                  val charging = st == BatteryManager.BATTERY_STATUS_CHARGING || st == BatteryManager.BATTERY_STATUS_FULL
+                  return "Battery ${lvl * 100 / scale} percent, " + if (charging) "charge ho rahi hai" else "charge nahi ho rahi"
+              }
+
+              private fun location(ctx: Context): String {
+                  if (ctx.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED)
+                      return "Location permission nahi mili"
+                  val lm = ctx.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+                  val loc = lm.getProviders(true).mapNotNull {
+                      try { lm.getLastKnownLocation(it) } catch (_: SecurityException) { null }
+                  }.maxByOrNull { it.time } ?: return "Location nahi mili, GPS on karein"
+                  return "latitude=${loc.latitude}, longitude=${loc.longitude}"
+              }
+          }
+          AIRA_EOF
+          cat > app/src/main/java/com/aira/assistant/AiraAccessibility.kt <<'AIRA_EOF'
+          package com.aira.assistant
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.content.Intent
+          import android.graphics.Path
+          import android.os.Bundle
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityNodeInfo
+
+          /** Phone ko haath ki tarah chalane wali service: app kholna, tap, type, scroll. */
+          class AiraAccessibility : AccessibilityService() {
+              companion object { var instance: AiraAccessibility? = null }
+
+              override fun onServiceConnected() { instance = this }
+              override fun onUnbind(intent: Intent?): Boolean { instance = null; return super.onUnbind(intent) }
+              override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+
+              fun openApp(name: String): String {
+                  val pm = packageManager
+                  val apps = pm.queryIntentActivities(
+                      Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0
+                  )
+                  val m = apps.firstOrNull { it.loadLabel(pm).toString().contains(name, true) }
+                      ?: return "App nahi mili: $name"
+                  val i = pm.getLaunchIntentForPackage(m.activityInfo.packageName) ?: return "App khul nahi saki"
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  startActivity(i)
+                  return "${m.loadLabel(pm)} khul gayi"
+              }
+
+              fun readScreen(): String {
+                  val out = ArrayList<String>()
+                  fun walk(n: AccessibilityNodeInfo?) {
+                      if (n == null || out.size >= 60) return
+                      val t = (n.text ?: n.contentDescription)?.toString()
+                      if (!t.isNullOrBlank()) {
+                          val tag = if (n.isEditable) " [textbox]" else if (n.isClickable) " [button]" else ""
+                          out.add(t.take(60) + tag)
+                      }
+                      for (i in 0 until n.childCount) walk(n.getChild(i))
+                  }
+                  walk(rootInActiveWindow)
+                  return if (out.isEmpty()) "Screen par kuch nahi mila" else out.joinToString("\n")
+              }
+
+              fun tapText(t: String): String {
+                  val root = rootInActiveWindow ?: return "Screen nahi mili"
+                  var n: AccessibilityNodeInfo? = root.findAccessibilityNodeInfosByText(t).firstOrNull()
+                      ?: return "'$t' screen par nahi mila"
+                  while (n != null && !n.isClickable) n = n.parent
+                  return if (n?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true) "'$t' dab gaya" else "Tap nahi hua"
+              }
+
+              fun typeText(t: String, submit: Boolean): String {
+                  val root = rootInActiveWindow ?: return "Screen nahi mili"
+                  val n = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findEditable(root)
+                      ?: return "Koi text box nahi mila"
+                  n.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                  val args = Bundle().apply {
+                      putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, t)
+                  }
+                  if (!n.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) return "Type nahi hua"
+                  if (submit && android.os.Build.VERSION.SDK_INT >= 30)
+                      n.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                  return "Likh diya"
+              }
+
+              private fun findEditable(n: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+                  if (n == null) return null
+                  if (n.isEditable) return n
+                  for (i in 0 until n.childCount) findEditable(n.getChild(i))?.let { return it }
+                  return null
+              }
+
+              fun scroll(dir: String): String {
+                  val d = resources.displayMetrics
+                  val w = d.widthPixels.toFloat(); val h = d.heightPixels.toFloat()
+                  val p = Path()
+                  when (dir) {
+                      "up" -> { p.moveTo(w / 2, h * 0.25f); p.lineTo(w / 2, h * 0.75f) }
+                      "left" -> { p.moveTo(w * 0.8f, h / 2); p.lineTo(w * 0.2f, h / 2) }
+                      "right" -> { p.moveTo(w * 0.2f, h / 2); p.lineTo(w * 0.8f, h / 2) }
+                      else -> { p.moveTo(w / 2, h * 0.75f); p.lineTo(w / 2, h * 0.25f) }
+                  }
+                  dispatchGesture(
+                      GestureDescription.Builder()
+                          .addStroke(GestureDescription.StrokeDescription(p, 0, 220)).build(), null, null
+                  )
+                  return "Scroll $dir ho gaya"
+              }
+
+              /** Screen ke kisi bhi hisse par tap (percent me), double=true to like jaisa double tap. */
+              fun tapAt(xPct: Double, yPct: Double, double: Boolean): String {
+                  val d = resources.displayMetrics
+                  val x = (d.widthPixels * xPct / 100).toFloat()
+                  val y = (d.heightPixels * yPct / 100).toFloat()
+                  val g = GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(Path().apply { moveTo(x, y) }, 0, 50))
+                  if (double) g.addStroke(GestureDescription.StrokeDescription(Path().apply { moveTo(x, y) }, 160, 50))
+                  dispatchGesture(g.build(), null, null)
+                  return if (double) "Double tap ho gaya" else "Tap ho gaya"
+              }
+
+              fun system(name: String): String {
+                  val id = when (name) {
+                      "back" -> GLOBAL_ACTION_BACK
+                      "home" -> GLOBAL_ACTION_HOME
+                      "recents" -> GLOBAL_ACTION_RECENTS
+                      "notifications" -> GLOBAL_ACTION_NOTIFICATIONS
+                      "quick_settings" -> GLOBAL_ACTION_QUICK_SETTINGS
+                      "screenshot" -> GLOBAL_ACTION_TAKE_SCREENSHOT
+                      "lock" -> GLOBAL_ACTION_LOCK_SCREEN
+                      else -> return "Ye system action nahi: $name"
+                  }
+                  return if (performGlobalAction(id)) "$name ho gaya" else "$name nahi ho saka"
+              }
+          }
+          AIRA_EOF
+          cat > app/src/main/java/com/aira/assistant/AiraBus.kt <<'AIRA_EOF'
+          package com.aira.assistant
+
+          import android.os.Handler
+          import android.os.Looper
+
+          enum class Mode { IDLE, LISTENING, THINKING, SPEAKING }
+
+          /** Service aur screen ke beech live state. */
+          object AiraBus {
+              private val h = Handler(Looper.getMainLooper())
+              @Volatile var mode = Mode.IDLE
+              @Volatile var running = false
+              @Volatile var level = 0f          // awaz ki unchai (0..1), orb isse hilta hai
+              @Volatile var heard = ""
+              @Volatile var reply = ""
+              var onChange: (() -> Unit)? = null
+
+              fun set(m: Mode) { mode = m; ping() }
+              fun setHeard(t: String) { heard = t; reply = ""; ping() }
+              fun appendReply(s: String) { reply = if (reply.isBlank()) s else "$reply $s"; ping() }
+              fun ping() { h.post { onChange?.invoke() } }
+          }
+          AIRA_EOF
+          cat > app/src/main/java/com/aira/assistant/AiraNotifications.kt <<'AIRA_EOF'
+          package com.aira.assistant
+
+          import android.app.Notification
+          import android.service.notification.NotificationListenerService
+          import android.service.notification.StatusBarNotification
+
+          /** Aane wali notifications (WhatsApp, SMS, ...) yaad rakhti hai taake Aira parh kar suna sake. */
+          class AiraNotifications : NotificationListenerService() {
+              companion object {
+                  private val items = ArrayDeque<String>()
+                  @Synchronized fun add(s: String) { items.addFirst(s); while (items.size > 25) items.removeLast() }
+                  @Synchronized fun recent(): String =
+                      if (items.isEmpty()) "Koi nayi notification nahi" else items.take(15).joinToString("\n")
+              }
+
+              override fun onNotificationPosted(sbn: StatusBarNotification) {
+                  if (sbn.packageName == packageName || sbn.isOngoing) return
+                  val e = sbn.notification.extras
+                  val title = e.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
+                  val text = e.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
+                  if (title.isBlank() && text.isBlank()) return
+                  val app = try {
+                      packageManager.getApplicationLabel(packageManager.getApplicationInfo(sbn.packageName, 0)).toString()
+                  } catch (_: Exception) { sbn.packageName }
+                  add("$app: $title - $text".take(200))
+              }
+          }
+          AIRA_EOF
+          cat > app/src/main/java/com/aira/assistant/AiraService.kt <<'AIRA_EOF'
+          package com.aira.assistant
+
+          import android.app.*
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.drawable.Icon
+          import android.media.AudioManager
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.IBinder
+          import android.os.PowerManager
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import kotlinx.coroutines.*
+          import kotlinx.coroutines.channels.Channel
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          /** "Hey Aira" -> Reflex (foran) ya Claude (streaming) -> kaam -> jumla-ba-jumla awaz. Background me hamesha. */
+          class AiraService : Service() {
+              private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+              private var rec: SpeechRecognizer? = null
+              private var job: Job? = null
+              private var wake: PowerManager.WakeLock? = null
+              private var waitingCommand = false
+              private var busy = false
+              private var started = false
+              private lateinit var voice: Voice
+              private lateinit var claude: ClaudeClient
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  when (intent?.action) {
+                      "com.aira.STOP" -> { stopSelf(); return START_NOT_STICKY }
+                      "com.aira.STOP_SPEAK" -> { stopSpeaking(); return START_STICKY }
+                  }
+                  showNotification()
+                  if (!started) {
+                      started = true
+                      AiraBus.running = true
+                      val p = getSharedPreferences("aira", MODE_PRIVATE)
+                      voice = Voice(
+                          this, p.getString("el", "") ?: "", p.getString("voice", "") ?: "",
+                          p.getString("elmodel", "eleven_multilingual_v2") ?: "eleven_multilingual_v2"
+                      )
+                      val model = if (p.getBoolean("fast", true)) "claude-haiku-5-5" else "claude-sonnet-5-5"
+                      claude = ClaudeClient(p.getString("claude", "") ?: "", model, { extraContext() }) { n, a ->
+                          Actions.run(this, n, a)
+                      }
+                      wake = (getSystemService(Context.POWER_SERVICE) as PowerManager)
+                          .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Aira::listen").apply { acquire() }
+                      muteBeep(true)
+                      AiraBus.set(Mode.IDLE)
+                      listen()
+                  }
+                  return START_STICKY
+              }
+
+              private fun extraContext(): String {
+                  val now = SimpleDateFormat("EEEE, d MMMM yyyy, h:mm a", Locale.ENGLISH).format(Date())
+                  val mem = Memory.dump(this)
+                  val hasEl = !getSharedPreferences("aira", MODE_PRIVATE).getString("el", "").isNullOrBlank()
+                  val langRule = if (hasEl)
+                      "Zubaan: user Urdu ya Roman Urdu bole to jawab Urdu script (اردو) me do taake awaz sahi bole. English bole to English me. Mix bole to jis me zyada ho. Beech me zubaan badle to tum bhi badlo."
+                  else
+                      "Zubaan: user Urdu bole to Roman Urdu (English huroof) me jawab do. English bole to English me. Beech me zubaan badle to tum bhi badlo."
+                  return "Abhi ka waqt: $now\n$langRule" + if (mem.isBlank()) "" else "\nYaad rakhi hui baatein:\n$mem"
+              }
+
+              private fun showNotification() {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("aira", "Aira", NotificationManager.IMPORTANCE_LOW))
+                  fun act(a: String, label: String, icon: Int) = Notification.Action.Builder(
+                      Icon.createWithResource(this, icon), label,
+                      PendingIntent.getService(
+                          this, a.hashCode(), Intent(this, AiraService::class.java).setAction(a),
+                          PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                      )
+                  ).build()
+                  val n = Notification.Builder(this, "aira")
+                      .setContentTitle("Aira sun rahi hai")
+                      .setContentText("\"Hey Aira\" bolein")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .addAction(act("com.aira.STOP_SPEAK", "Chup", android.R.drawable.ic_media_pause))
+                      .addAction(act("com.aira.STOP", "Band", android.R.drawable.ic_delete))
+                      .build()
+                  if (Build.VERSION.SDK_INT >= 30)
+                      startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                  else startForeground(1, n)
+              }
+
+              private fun muteBeep(on: Boolean) {
+                  try {
+                      val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                      val d = if (on) AudioManager.ADJUST_MUTE else AudioManager.ADJUST_UNMUTE
+                      am.adjustStreamVolume(AudioManager.STREAM_NOTIFICATION, d, 0)
+                      am.adjustStreamVolume(AudioManager.STREAM_SYSTEM, d, 0)
+                  } catch (_: Exception) {}
+              }
+
+              private fun findWake(t: String): Int? {
+                  val l = t.lowercase()
+                  for (w in listOf("aira", "ayra", "aera", "hey ira", "hay ira", "hi ira", "hey era", "ایرا", "آئرا", "ائرا", "ائیرا", "آیرا", "ایرہ")) {
+                      val i = l.indexOf(w)
+                      if (i >= 0) return i + w.length
+                  }
+                  return null
+              }
+
+              private fun listen() {
+                  if (busy) return
+                  AiraBus.set(if (waitingCommand) Mode.LISTENING else Mode.IDLE)
+                  rec?.destroy()
+                  rec = SpeechRecognizer.createSpeechRecognizer(this).apply {
+                      setRecognitionListener(object : RecognitionListener {
+                          override fun onResults(b: Bundle?) {
+                              val t = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
+                              onHeard(t)
+                          }
+                          override fun onError(e: Int) {
+                              scope.launch {
+                                  delay(if (e == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 1500 else 300)
+                                  waitingCommand = false
+                                  listen()
+                              }
+                          }
+                          override fun onRmsChanged(v: Float) { AiraBus.level = ((v + 2f) / 12f).coerceIn(0f, 1f) }
+                          override fun onReadyForSpeech(p: Bundle?) {}
+                          override fun onBeginningOfSpeech() { if (!waitingCommand) AiraBus.set(Mode.LISTENING) }
+                          override fun onBufferReceived(b: ByteArray?) {}
+                          override fun onEndOfSpeech() {}
+                          override fun onPartialResults(b: Bundle?) {}
+                          override fun onEvent(t: Int, b: Bundle?) {}
+                      })
+                      val lang = getSharedPreferences("aira", MODE_PRIVATE).getString("lang", "mix")
+                      val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                          .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                          .putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (lang == "en") "en-US" else "ur-PK")
+                      // Urdu + English dono: Urdu pehle, English saath (Android 13+ me recognizer dono ko consider karta hai)
+                      if (lang == "mix" && Build.VERSION.SDK_INT >= 33)
+                          i.putExtra(RecognizerIntent.EXTRA_ADDITIONAL_LANGUAGES, arrayOf("en-US"))
+                      startListening(i)
+                  }
+              }
+
+              private fun onHeard(text: String) {
+                  if (text.isBlank()) { waitingCommand = false; listen(); return }
+                  var cmd = text
+                  if (!waitingCommand) {
+                      val end = findWake(text)
+                      if (end == null) { listen(); return }
+                      cmd = text.substring(end).trim(' ', ',', '،', '.')
+                      if (cmd.isBlank()) {
+                          waitingCommand = true
+                          busy = true
+                          job = scope.launch { voice.speak("Ji, boliye"); finishTurn() }
+                          return
+                      }
+                  }
+                  waitingCommand = false
+                  handle(cmd)
+              }
+
+              private fun finishTurn() {
+                  busy = false
+                  waitingCommand = true      // jawab ke baad thodi der bina "Hey Aira" ke sunti hai (chain / follow-up)
+                  listen()
+              }
+
+              private fun stopSpeaking() {
+                  job?.cancel()
+                  busy = false
+                  waitingCommand = false
+                  AiraBus.set(Mode.IDLE)
+                  listen()
+              }
+
+              private fun clean(s: String) = s.replace(Regex("[*_#`]"), "")
+
+              private fun handle(cmd: String) {
+                  busy = true
+                  rec?.destroy(); rec = null
+                  AiraBus.setHeard(cmd)
+                  AiraBus.set(Mode.THINKING)
+                  job = scope.launch {
+                      // 1) Reflex: chhote hukm foran, bina internet
+                      val quick = try { Reflex.tryRun(this@AiraService, cmd) } catch (e: CancellationException) { throw e } catch (e: Exception) { null }
+                      if (quick != null) {
+                          if (quick.isNotEmpty()) { AiraBus.set(Mode.SPEAKING); AiraBus.appendReply(quick); voice.speak(quick) }
+                          finishTurn()
+                          return@launch
+                      }
+                      // 2) Claude: streaming, jumla milte hi bolna
+                      val sentences = Channel<String>(Channel.UNLIMITED)
+                      val speaker = launch { voice.speakStream(sentences) }
+                      try {
+                          claude.ask(
+                              cmd,
+                              onSentence = { s -> AiraBus.set(Mode.SPEAKING); AiraBus.appendReply(s); sentences.trySend(clean(s)) },
+                              onTool = { AiraBus.set(Mode.THINKING) }
+                          )
+                      } catch (e: CancellationException) {
+                          throw e
+                      } catch (e: Exception) {
+                          val m = if (e.message?.contains("401") == true) "API key theek nahi hai." else "Maaf kijiye, masla aa gaya."
+                          AiraBus.appendReply(m); sentences.trySend(m)
+                      }
+                      sentences.close()
+                      speaker.join()
+                      finishTurn()
+                  }
+              }
+
+              override fun onDestroy() {
+                  AiraBus.running = false
+                  AiraBus.set(Mode.IDLE)
+                  muteBeep(false)
+                  scope.cancel()
+                  rec?.destroy()
+                  try { wake?.release() } catch (_: Exception) {}
+                  super.onDestroy()
+              }
+          }
+          AIRA_EOF
+          cat > app/src/main/java/com/aira/assistant/BootReceiver.kt <<'AIRA_EOF'
+          package com.aira.assistant
+
+          import android.app.*
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+
+          /** Android 14+ boot par mic service khud shuru nahi hone deta, isliye ek tap wali notification dikhate hain. */
+          class BootReceiver : BroadcastReceiver() {
+              override fun onReceive(c: Context, i: Intent) {
+                  if (i.action != Intent.ACTION_BOOT_COMPLETED) return
+                  val nm = c.getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("aira_boot", "Aira shuru", NotificationManager.IMPORTANCE_DEFAULT))
+                  val pi = PendingIntent.getActivity(
+                      c, 0, Intent(c, MainActivity::class.java).putExtra("autostart", true).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                  )
+                  nm.notify(
+                      2, Notification.Builder(c, "aira_boot").setContentTitle("Aira shuru karein")
+                          .setContentText("Tap karein, Aira sunna shuru kar degi")
+                          .setSmallIcon(android.R.drawable.ic_btn_speak_now).setContentIntent(pi).setAutoCancel(true).build()
+                  )
+              }
+          }
+          AIRA_EOF
+          cat > app/src/main/java/com/aira/assistant/ClaudeClient.kt <<'AIRA_EOF'
+          package com.aira.assistant
+
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.withContext
+          import okhttp3.MediaType.Companion.toMediaType
+          import okhttp3.OkHttpClient
+          import okhttp3.Request
+          import okhttp3.RequestBody.Companion.toRequestBody
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.util.TreeMap
+          import java.util.concurrent.TimeUnit
+
+          /** Claude se streaming jawab: har poora jumla milte hi onSentence call hota hai (bolna foran shuru). */
+          class ClaudeClient(
+              private val apiKey: String,
+              private val model: String,
+              private val extra: () -> String,
+              private val runTool: suspend (String, JSONObject) -> String
+          ) {
+              private val http = OkHttpClient.Builder().readTimeout(60, TimeUnit.SECONDS).build()
+              private val history = JSONArray()
+
+              private val system = """
+          Tum Aira ho: ek dostana, shaista, samajhdar larki jaisi voice assistant jo user ke Android phone par chalti ho. Tum uski dost bhi ho aur assistant bhi.
+          - User ki zubaan (Urdu/Roman Urdu/English) me jawab do. Sirf 1-2 chhote jumle. Koi markdown, emoji ya list nahi, kyunki jawab bola jayega.
+          - Har sawal ka jawab do. Taza ya mushkil maloomat (khabar, mausam, rate, score) ke liye web_search use karo. Mausam ya "mere paas" ke liye pehle get_location.
+          - Agar kaam ke liye zaroori cheez adhoori ho (kis ko? kya likhna hai? kitne baje?) to sirf EK chhota sawal pucho aur ruk jao. User ka jawab agle jumle me aayega aur tum yaad rakhogi.
+          - Agar user ne naam aur matn saaf bata diya ho to seedha kaam karo, dobara mat pucho.
+          - Paise bhejne, banking/payment ya kuch delete karne wale kaam sirf tab karo jab user ne saaf hukm diya ho, warna pehle pucho.
+          - Phone ke kaam tools se karo. App ka naam English me do. WhatsApp message ke liye whatsapp_send. YouTube ya Google search ke liye open_url (jaise https://www.youtube.com/results?search_query=...). Jagah ke liye navigate.
+          - Reel/video like karne ke liye tap_screen double=true (screen ke darmiyan). Agli video ke liye scroll down.
+          - Screen samajhne ke liye read_screen, phir tap_text/type_text. Notifications/naye messages ke liye read_notifications aur unhe suna do.
+          - Zaroori baatein (user ka naam, rishtay, nickname jaise "ammi" = contact, pasand) remember tool se yaad rakho, aur neeche di gayi yaad rakhi baatein use karo.
+          - Kaam se pehle ek chhota jumla bol sakti ho ("Abhi karti hun"), kaam ke baad sirf chhota confirmation.
+          """.trimIndent()
+
+              private val tools = JSONArray("""
+          [
+           {"name":"open_app","description":"Phone me koi app kholo","input_schema":{"type":"object","properties":{"name":{"type":"string","description":"App ka English naam"}},"required":["name"]}},
+           {"name":"call_contact","description":"Kisi contact ya number ko call karo","input_schema":{"type":"object","properties":{"who":{"type":"string"}},"required":["who"]}},
+           {"name":"send_sms","description":"Normal SMS bhejo","input_schema":{"type":"object","properties":{"who":{"type":"string"},"text":{"type":"string"}},"required":["who","text"]}},
+           {"name":"whatsapp_send","description":"WhatsApp par contact ko message bhejo (khud chat khol kar send dabati hai)","input_schema":{"type":"object","properties":{"who":{"type":"string","description":"Contact ka naam ya number"},"text":{"type":"string"}},"required":["who","text"]}},
+           {"name":"answer_call","description":"Aati hui call utha lo","input_schema":{"type":"object","properties":{}}},
+           {"name":"end_call","description":"Chalti hui call band karo","input_schema":{"type":"object","properties":{}}},
+           {"name":"read_screen","description":"Abhi screen par jo text/buttons hain unki list do","input_schema":{"type":"object","properties":{}}},
+           {"name":"tap_text","description":"Screen par us text ya button par tap karo","input_schema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}},
+           {"name":"tap_screen","description":"Screen ke point par tap. x,y percent me (0-100). double=true to double tap (like ke liye)","input_schema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"double":{"type":"boolean"}},"required":["x","y"]}},
+           {"name":"type_text","description":"Focused text box me text likho. submit=true ho to enter dabao","input_schema":{"type":"object","properties":{"text":{"type":"string"},"submit":{"type":"boolean"}},"required":["text"]}},
+           {"name":"scroll","description":"Swipe: down = agla video/neeche, up = pichla/upar, left = agli story/photo, right = pichli","input_schema":{"type":"object","properties":{"direction":{"type":"string","enum":["down","up","left","right"]}},"required":["direction"]}},
+           {"name":"system_action","description":"Phone ke system buttons","input_schema":{"type":"object","properties":{"name":{"type":"string","enum":["back","home","recents","notifications","quick_settings","screenshot","lock"]}},"required":["name"]}},
+           {"name":"set_alarm","description":"Alarm lagao","input_schema":{"type":"object","properties":{"hour":{"type":"integer","description":"24 ghante"},"minute":{"type":"integer"},"label":{"type":"string"}},"required":["hour"]}},
+           {"name":"set_timer","description":"Timer lagao","input_schema":{"type":"object","properties":{"seconds":{"type":"integer"}},"required":["seconds"]}},
+           {"name":"flashlight","description":"Torch on/off","input_schema":{"type":"object","properties":{"on":{"type":"boolean"}},"required":["on"]}},
+           {"name":"volume","description":"Awaz: level (0-100) ya direction up/down","input_schema":{"type":"object","properties":{"level":{"type":"integer"},"direction":{"type":"string","enum":["up","down"]}}}},
+           {"name":"open_url","description":"Link kholo (YouTube/Google search wagera)","input_schema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}},
+           {"name":"navigate","description":"Maps me jagah kholo","input_schema":{"type":"object","properties":{"place":{"type":"string"}},"required":["place"]}},
+           {"name":"battery_status","description":"Battery kitni hai","input_schema":{"type":"object","properties":{}}},
+           {"name":"get_location","description":"User ki mojooda location (latitude/longitude)","input_schema":{"type":"object","properties":{}}},
+           {"name":"read_notifications","description":"Haal hi me aayi notifications/messages","input_schema":{"type":"object","properties":{}}},
+           {"name":"remember","description":"Koi zaroori baat hamesha ke liye yaad rakho","input_schema":{"type":"object","properties":{"key":{"type":"string"},"value":{"type":"string"}},"required":["key","value"]}},
+           {"type":"web_search_20250305","name":"web_search","max_uses":3}
+          ]
+          """.trimIndent())
+
+              /** Buffer se poore jumle nikal kar out() ko deta hai. */
+              private fun flush(sb: StringBuilder, force: Boolean, out: (String) -> Unit) {
+                  var i = 0
+                  var start = 0
+                  while (i < sb.length) {
+                      val c = sb[i]
+                      val end = c in "!?؟۔।\n" || (c == '.' && i + 1 < sb.length && sb[i + 1].isWhitespace())
+                      if (end) {
+                          val s = sb.substring(start, i + 1).trim()
+                          if (s.isNotEmpty()) out(s)
+                          start = i + 1
+                      }
+                      i++
+                  }
+                  sb.delete(0, start)
+                  if (force && sb.isNotBlank()) { out(sb.toString().trim()); sb.clear() }
+              }
+
+              private fun streamCall(onSentence: (String) -> Unit): Pair<JSONArray, String> {
+                  val body = JSONObject()
+                      .put("model", model).put("max_tokens", 1000).put("stream", true)
+                      .put("system", system + "\n\n" + extra()).put("tools", tools).put("messages", history)
+                      .toString().toRequestBody("application/json".toMediaType())
+                  val req = Request.Builder()
+                      .url("https://api.anthropic.com/v1/messages")
+                      .header("x-api-key", apiKey).header("anthropic-version", "2023-06-01")
+                      .post(body).build()
+
+                  http.newCall(req).execute().use { r ->
+                      if (!r.isSuccessful) error("API ${r.code}: ${r.body?.string()}")
+                      val src = r.body!!.source()
+                      val blocks = TreeMap<Int, JSONObject>()
+                      val bufs = HashMap<Int, StringBuilder>()
+                      val pending = StringBuilder()
+                      var stop = ""
+                      while (true) {
+                          val line = src.readUtf8Line() ?: break
+                          if (!line.startsWith("data:")) continue
+                          val ev = JSONObject(line.substring(5).trim())
+                          when (ev.getString("type")) {
+                              "content_block_start" -> {
+                                  val i = ev.getInt("index")
+                                  blocks[i] = ev.getJSONObject("content_block")
+                                  bufs[i] = StringBuilder()
+                              }
+                              "content_block_delta" -> {
+                                  val i = ev.getInt("index")
+                                  val d = ev.getJSONObject("delta")
+                                  when (d.getString("type")) {
+                                      "text_delta" -> {
+                                          val t = d.getString("text")
+                                          bufs[i]!!.append(t); pending.append(t)
+                                          flush(pending, false, onSentence)
+                                      }
+                                      "input_json_delta" -> bufs[i]!!.append(d.getString("partial_json"))
+                                  }
+                              }
+                              "content_block_stop" -> {
+                                  val i = ev.getInt("index")
+                                  val cb = blocks[i]!!
+                                  when (cb.getString("type")) {
+                                      "text" -> { cb.put("text", bufs[i].toString()); cb.remove("citations") }
+                                      "tool_use", "server_tool_use" ->
+                                          cb.put("input", if (bufs[i]!!.isBlank()) JSONObject() else JSONObject(bufs[i].toString()))
+                                  }
+                              }
+                              "message_delta" -> stop = ev.getJSONObject("delta").optString("stop_reason", stop)
+                              "error" -> error(ev.toString())
+                          }
+                      }
+                      flush(pending, true, onSentence)
+                      val arr = JSONArray()
+                      for (b in blocks.values) {
+                          if (b.getString("type") == "text" && b.optString("text").isBlank()) continue
+                          arr.put(b)
+                      }
+                      return arr to stop
+                  }
+              }
+
+              suspend fun ask(userText: String, onSentence: (String) -> Unit, onTool: (String) -> Unit): String {
+                  if (history.length() > 40) while (history.length() > 0) history.remove(0)
+                  history.put(JSONObject().put("role", "user").put("content", userText))
+                  val spoken = StringBuilder()
+
+                  repeat(10) {
+                      val (content, stop) = withContext(Dispatchers.IO) {
+                          streamCall { s -> spoken.append(s).append(' '); onSentence(s) }
+                      }
+                      if (content.length() > 0) history.put(JSONObject().put("role", "assistant").put("content", content))
+
+                      when (stop) {
+                          "tool_use" -> {
+                              val results = JSONArray()
+                              for (i in 0 until content.length()) {
+                                  val b = content.getJSONObject(i)
+                                  if (b.getString("type") == "tool_use") {
+                                      onTool(b.getString("name"))
+                                      val out = try { runTool(b.getString("name"), b.getJSONObject("input")) }
+                                      catch (e: Exception) { "Error: ${e.message}" }
+                                      results.put(
+                                          JSONObject().put("type", "tool_result")
+                                              .put("tool_use_id", b.getString("id")).put("content", out)
+                                      )
+                                  }
+                              }
+                              history.put(JSONObject().put("role", "user").put("content", results))
+                          }
+                          "pause_turn" -> {}   // web search lamba chala, dobara chalao
+                          else -> {
+                              if (spoken.isBlank()) onSentence("Ho gaya.")
+                              return spoken.toString().trim()
+                          }
+                      }
+                  }
+                  return "Maaf kijiye, kaam poora nahi ho saka."
+              }
+          }
+          AIRA_EOF
+          cat > app/src/main/java/com/aira/assistant/MainActivity.kt <<'AIRA_EOF'
+          package com.aira.assistant
+
+          import android.Manifest
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.app.NotificationManager
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.PowerManager
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.widget.*
+
+          class MainActivity : Activity() {
+              private val GOLD = Color.parseColor("#D4AF37")
+              private val BG = Color.parseColor("#0B0B0F")
+              private lateinit var status: TextView
+              private lateinit var heard: TextView
+              private lateinit var reply: TextView
+              private lateinit var missing: TextView
+              private lateinit var toggle: Button
+              private lateinit var setup: Button
+
+              private class Perm(val name: String, val ok: () -> Boolean, val grant: () -> Unit)
+
+              private fun has(p: String) = checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private val perms by lazy {
+                  listOf(
+                      Perm("Microphone", { has(Manifest.permission.RECORD_AUDIO) }) {
+                          requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 10)
+                      },
+                      Perm("Call", { has(Manifest.permission.CALL_PHONE) && has(Manifest.permission.ANSWER_PHONE_CALLS) }) {
+                          requestPermissions(arrayOf(Manifest.permission.CALL_PHONE, Manifest.permission.ANSWER_PHONE_CALLS), 11)
+                      },
+                      Perm("SMS + Contacts", { has(Manifest.permission.SEND_SMS) && has(Manifest.permission.READ_CONTACTS) }) {
+                          requestPermissions(arrayOf(Manifest.permission.SEND_SMS, Manifest.permission.READ_CONTACTS), 12)
+                      },
+                      Perm("Location", { has(Manifest.permission.ACCESS_FINE_LOCATION) }) {
+                          requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION), 13)
+                      },
+                      Perm("Notifications", { Build.VERSION.SDK_INT < 33 || has(Manifest.permission.POST_NOTIFICATIONS) }) {
+                          requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 14)
+                      },
+                      Perm("Battery Unrestricted", { getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName) }) {
+                          startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
+                      },
+                      Perm("Display over apps", { Settings.canDrawOverlays(this) }) {
+                          startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                      },
+                      Perm("Accessibility", { AiraAccessibility.instance != null }) {
+                          startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                      },
+                      Perm("Notification access", {
+                          Settings.Secure.getString(contentResolver, "enabled_notification_listeners")?.contains(packageName) == true
+                      }) { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) },
+                      Perm("Do Not Disturb access", { getSystemService(NotificationManager::class.java).isNotificationPolicyAccessGranted }) {
+                          startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
+                      }
+                  )
+              }
+
+              private fun pill(filled: Boolean) = GradientDrawable().apply {
+                  cornerRadius = dp(28).toFloat()
+                  if (filled) setColor(GOLD) else { setColor(Color.TRANSPARENT); setStroke(dp(1), GOLD) }
+              }
+
+              private fun button(t: String, filled: Boolean, onClick: () -> Unit) = Button(this).apply {
+                  text = t; isAllCaps = false; textSize = 15f; stateListAnimator = null
+                  setTextColor(if (filled) Color.BLACK else GOLD)
+                  background = pill(filled)
+                  setOnClickListener { onClick() }
+              }
+
+              private fun lp(h: Int = LinearLayout.LayoutParams.WRAP_CONTENT, top: Int = 0) =
+                  LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, h).apply { topMargin = dp(top) }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.statusBarColor = BG
+                  window.navigationBarColor = BG
+
+                  val title = TextView(this).apply {
+                      text = "A I R A"; setTextColor(GOLD); textSize = 28f; gravity = Gravity.CENTER
+                      typeface = Typeface.create("serif", Typeface.BOLD); letterSpacing = 0.25f
+                  }
+                  status = TextView(this).apply { setTextColor(Color.parseColor("#E8E2D0")); textSize = 16f; gravity = Gravity.CENTER }
+                  heard = TextView(this).apply { setTextColor(Color.parseColor("#9A9484")); textSize = 14f; gravity = Gravity.CENTER }
+                  reply = TextView(this).apply { setTextColor(Color.WHITE); textSize = 16f; gravity = Gravity.CENTER }
+                  missing = TextView(this).apply { setTextColor(Color.parseColor("#C9A24A")); textSize = 12f; gravity = Gravity.CENTER }
+                  val replyScroll = ScrollView(this).apply { addView(reply) }
+                  setup = button("", true) { perms.firstOrNull { !it.ok() }?.grant?.invoke() }
+                  toggle = button("", false) { onToggle() }
+                  val settingsBtn = button("Settings", false) { settings() }
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL; setBackgroundColor(BG)
+                      setPadding(dp(24), dp(48), dp(24), dp(24))
+                      addView(title, lp())
+                      addView(OrbView(this@MainActivity), LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1.3f))
+                      addView(status, lp(top = 4))
+                      addView(heard, lp(top = 8))
+                      addView(replyScroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 0.9f).apply { topMargin = dp(8) })
+                      addView(missing, lp(top = 8))
+                      addView(setup, lp(dp(52), 8))
+                      addView(toggle, lp(dp(52), 8))
+                      addView(settingsBtn, lp(dp(48), 8))
+                  }
+                  setContentView(root)
+                  render()
+                  if (intent.getBooleanExtra("autostart", false)) startAira()
+              }
+
+              override fun onResume() { super.onResume(); AiraBus.onChange = { render() }; render() }
+              override fun onPause() { super.onPause(); AiraBus.onChange = null }
+
+              private fun render() {
+                  status.text = when (AiraBus.mode) {
+                      Mode.IDLE -> if (AiraBus.running) "\"Hey Aira\" bolein" else "Aira band hai"
+                      Mode.LISTENING -> "Sun rahi hun…"
+                      Mode.THINKING -> "Soch rahi hun…"
+                      Mode.SPEAKING -> "Bol rahi hun…"
+                  }
+                  heard.text = if (AiraBus.heard.isBlank()) "" else "Aap: ${AiraBus.heard}"
+                  reply.text = AiraBus.reply
+                  toggle.text = if (AiraBus.running) "Aira band karein" else "Aira shuru karein"
+                  val miss = perms.filter { !it.ok() }
+                  if (miss.isEmpty()) { setup.visibility = android.view.View.GONE; missing.text = "Sab permissions ✓" }
+                  else {
+                      setup.visibility = android.view.View.VISIBLE
+                      setup.text = "Permission do: ${miss.first().name}"
+                      missing.text = "Baqi (${miss.size}): " + miss.joinToString(" • ") { it.name }
+                  }
+              }
+
+              private fun onToggle() {
+                  if (AiraBus.running) {
+                      stopService(Intent(this, AiraService::class.java))
+                      AiraBus.running = false; AiraBus.set(Mode.IDLE)
+                  } else startAira()
+              }
+
+              private fun startAira() {
+                  val p = getSharedPreferences("aira", MODE_PRIVATE)
+                  if (p.getString("claude", "").isNullOrBlank()) { settings(); return }
+                  if (!has(Manifest.permission.RECORD_AUDIO)) { requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 10); return }
+                  startForegroundService(Intent(this, AiraService::class.java))
+              }
+
+              override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, res: IntArray) {
+                  super.onRequestPermissionsResult(code, perms, res)
+                  render()
+              }
+
+              private fun settings() {
+                  val p = getSharedPreferences("aira", MODE_PRIVATE)
+                  fun et(hint: String, v: String) = EditText(this).apply { this.hint = hint; setText(v); setSingleLine() }
+                  val ck = et("Claude API key (sk-ant-...)", p.getString("claude", "") ?: "")
+                  val ek = et("ElevenLabs API key (larki ki awaz)", p.getString("el", "") ?: "")
+                  val ev = et("ElevenLabs Voice ID", p.getString("voice", "") ?: "")
+                  val em = et("ElevenLabs model", p.getString("elmodel", "eleven_multilingual_v2") ?: "eleven_multilingual_v2")
+                  val fast = CheckBox(this).apply { text = "Fast mode (jaldi jawab)"; isChecked = p.getBoolean("fast", true) }
+                  val langs = listOf("mix" to "Urdu + English (dono)", "ur" to "Sirf Urdu", "en" to "Sirf English")
+                  val spin = Spinner(this).apply {
+                      adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, langs.map { it.second })
+                      setSelection(langs.indexOfFirst { it.first == p.getString("lang", "mix") }.coerceAtLeast(0))
+                  }
+                  val box = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), 0)
+                      addView(TextView(this@MainActivity).apply { text = "Bolne ki zubaan" })
+                      listOf<android.view.View>(spin, ck, ek, ev, em, fast).forEach { addView(it) }
+                  }
+                  AlertDialog.Builder(this).setTitle("Settings").setView(box)
+                      .setPositiveButton("Save") { _, _ ->
+                          p.edit().putString("claude", ck.text.toString().trim())
+                              .putString("el", ek.text.toString().trim())
+                              .putString("voice", ev.text.toString().trim())
+                              .putString("elmodel", em.text.toString().trim().ifBlank { "eleven_multilingual_v2" })
+                              .putBoolean("fast", fast.isChecked).putString("lang", langs[spin.selectedItemPosition].first).apply()
+                          if (AiraBus.running) Toast.makeText(this, "Zubaan abhi se lagu; keys ke liye Aira dobara shuru karein", Toast.LENGTH_LONG).show()
+                      }
+                      .setNegativeButton("Cancel", null).show()
+              }
+          }
+          AIRA_EOF
+          cat > app/src/main/java/com/aira/assistant/Memory.kt <<'AIRA_EOF'
+          package com.aira.assistant
+
+          import android.content.Context
+
+          /** Aira ki yaaddasht: naam, rishtay, pasand... app band hone ke baad bhi yaad rehti hai. */
+          object Memory {
+              private fun p(c: Context) = c.applicationContext.getSharedPreferences("aira_memory", Context.MODE_PRIVATE)
+              fun put(c: Context, k: String, v: String) { p(c).edit().putString(k.lowercase().trim(), v).apply() }
+              fun dump(c: Context): String = p(c).all.entries.joinToString("\n") { "${it.key}: ${it.value}" }
+          }
+          AIRA_EOF
+          cat > app/src/main/java/com/aira/assistant/OrbView.kt <<'AIRA_EOF'
+          package com.aira.assistant
+
+          import android.animation.ValueAnimator
+          import android.content.Context
+          import android.graphics.*
+          import android.view.View
+          import android.view.animation.LinearInterpolator
+          import kotlin.math.PI
+          import kotlin.math.min
+          import kotlin.math.sin
+
+          /** Sone jaisa chamakta orb: sunte waqt awaz par, sochte/bolte waqt apne andaaz me hilta hai. */
+          class OrbView(ctx: Context) : View(ctx) {
+              private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+              private var phase = 0f
+              private var smooth = 0f
+
+              init {
+                  ValueAnimator.ofFloat(0f, 1f).apply {
+                      duration = 2600; repeatCount = ValueAnimator.INFINITE
+                      interpolator = LinearInterpolator()
+                      addUpdateListener { phase = it.animatedValue as Float; invalidate() }
+                      start()
+                  }
+              }
+
+              override fun onDraw(c: Canvas) {
+                  val cx = width / 2f
+                  val cy = height / 2f
+                  val base = min(width, height) * 0.24f
+                  val mode = AiraBus.mode
+                  val target = when (mode) {
+                      Mode.LISTENING -> 0.10f + AiraBus.level * 0.30f
+                      Mode.THINKING -> 0.10f
+                      Mode.SPEAKING -> 0.20f
+                      Mode.IDLE -> if (AiraBus.running) 0.04f else 0.0f
+                  }
+                  smooth += (target - smooth) * 0.12f
+                  val mid = when (mode) {
+                      Mode.THINKING -> 0xFFF3E2A9.toInt()
+                      Mode.SPEAKING -> 0xFFFFD84D.toInt()
+                      else -> 0xFFD4AF37.toInt()
+                  }
+                  val dim = if (!AiraBus.running) 0.45f else 1f
+
+                  for (k in 0 until 3) {
+                      val t = (phase + k / 3f) % 1f
+                      val r = base * (1.05f + t * (0.55f + smooth * 2.2f))
+                      p.shader = null; p.style = Paint.Style.STROKE; p.strokeWidth = 3f
+                      p.color = mid; p.alpha = ((1f - t) * 110 * dim).toInt()
+                      c.drawCircle(cx, cy, r, p)
+                  }
+                  val speed = if (mode == Mode.THINKING) 3f else 2f
+                  val rr = base * (1f + smooth * (0.6f + 0.4f * sin(phase * 2f * PI.toFloat() * speed)))
+                  p.style = Paint.Style.FILL
+                  p.shader = RadialGradient(
+                      cx - rr * 0.3f, cy - rr * 0.35f, rr * 1.4f,
+                      intArrayOf(0xFFFFF4C2.toInt(), mid, 0xFF4A360C.toInt()),
+                      floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP
+                  )
+                  p.alpha = (255 * dim).toInt()
+                  c.drawCircle(cx, cy, rr, p)
+                  p.shader = null
+              }
+          }
+          AIRA_EOF
+          cat > app/src/main/java/com/aira/assistant/Reflex.kt <<'AIRA_EOF'
+          package com.aira.assistant
+
+          import android.content.Context
+          import org.json.JSONObject
+
+          /**
+           * Aam chhote hukm bina Claude/internet ke foran chalte hain (kuch milliseconds me).
+           * "" = kaam ho gaya, khamoshi se. null = Reflex nahi samjha, Claude ko do.
+           */
+          object Reflex {
+              private val DOWN = Regex("^(next|next video|scroll|scroll down|scroll karo|agla|agli|agla video|agli video|neeche|neeche karo|اگلا|اگلی|اگلی ویڈیو|اگلا ویڈیو|نیچے)$")
+              private val UP = Regex("^(previous|previous video|scroll up|pichla|pichli|pichla video|pichli video|upar|اوپر|پچھلا|پچھلی|پچھلی ویڈیو)$")
+              private val BACK = Regex("^(back|go back|wapas|wapis|peeche|peeche jao|واپس|پیچھے)$")
+              private val HOME = Regex("^(home|go home|home par jao|ہوم)$")
+              private val TORCH_OFF = Regex(".*(torch|flashlight|ٹارچ).*(off|band|bujhao|بند).*|.*(off|band|bujhao).*(torch|flashlight).*")
+              private val TORCH_ON = Regex(".*(torch|flashlight|ٹارچ).*(on|chalao|jalao|kholo|آن).*|.*(on|chalao|jalao).*(torch|flashlight).*")
+              private val VOL_UP = Regex(".*(volume|awaz|آواز).*(up|zyada|barha|tez|badhao|بڑھا).*")
+              private val VOL_DOWN = Regex(".*(volume|awaz|آواز).*(down|kam|ghata|dheemi|کم).*")
+              private val OPEN1 = Regex("^open\\s+(.+)$")
+              private val OPEN2 = Regex("^(.+?)\\s+(kholo|khol do|khol dein|open karo|open kar do|open|کھولو|کھول دو)$")
+
+              suspend fun tryRun(ctx: Context, raw: String): String? {
+                  val t = raw.lowercase().trim().trimEnd('.', '!', '؟', '?', '۔').trim()
+                  suspend fun go(name: String, vararg kv: Pair<String, Any>): String {
+                      val o = JSONObject(); kv.forEach { o.put(it.first, it.second) }
+                      Actions.run(ctx, name, o, settle = false)
+                      return ""
+                  }
+                  return when {
+                      DOWN.matches(t) -> go("scroll", "direction" to "down")
+                      UP.matches(t) -> go("scroll", "direction" to "up")
+                      BACK.matches(t) -> go("system_action", "name" to "back")
+                      HOME.matches(t) -> go("system_action", "name" to "home")
+                      TORCH_OFF.matches(t) -> go("flashlight", "on" to false)
+                      TORCH_ON.matches(t) -> go("flashlight", "on" to true)
+                      VOL_UP.matches(t) -> go("volume", "direction" to "up")
+                      VOL_DOWN.matches(t) -> go("volume", "direction" to "down")
+                      else -> {
+                          val name = OPEN1.find(t)?.groupValues?.get(1) ?: OPEN2.find(t)?.groupValues?.get(1)
+                          if (name == null || name.split(" ").size > 3) return null
+                          val r = Actions.run(ctx, "open_app", JSONObject().put("name", name), settle = false)
+                          if (r.contains("nahi")) null else ""
+                      }
+                  }
+              }
+          }
+          AIRA_EOF
+          cat > app/src/main/java/com/aira/assistant/Voice.kt <<'AIRA_EOF'
+          package com.aira.assistant
+
+          import android.content.Context
+          import android.media.MediaPlayer
+          import android.speech.tts.TextToSpeech
+          import android.speech.tts.UtteranceProgressListener
+          import kotlinx.coroutines.*
+          import kotlinx.coroutines.channels.Channel
+          import kotlinx.coroutines.channels.ReceiveChannel
+          import okhttp3.MediaType.Companion.toMediaType
+          import okhttp3.OkHttpClient
+          import okhttp3.Request
+          import okhttp3.RequestBody.Companion.toRequestBody
+          import org.json.JSONObject
+          import java.io.File
+          import java.util.Locale
+          import java.util.UUID
+          import kotlin.coroutines.resume
+
+          /**
+           * Jumle aate hi bolna shuru: ek jumla chal raha hota hai aur agla jumla (ElevenLabs se) saath saath tayyar hota hai.
+           * Key na ho ya fail ho to phone ki apni awaz.
+           */
+          class Voice(
+              private val ctx: Context,
+              private val elKey: String,
+              private val voiceId: String,
+              private val model: String
+          ) {
+              private val http = OkHttpClient()
+              private var tts: TextToSpeech? = null
+              private var counter = 0
+              private val useEleven get() = elKey.isNotBlank() && voiceId.isNotBlank()
+
+              init {
+                  tts = TextToSpeech(ctx) { if (it == TextToSpeech.SUCCESS) tts?.language = Locale("ur", "PK") }
+              }
+
+              suspend fun speak(text: String) {
+                  val ch = Channel<String>(1)
+                  ch.trySend(text); ch.close()
+                  speakStream(ch)
+              }
+
+              suspend fun speakStream(sentences: ReceiveChannel<String>) = coroutineScope {
+                  val audio = Channel<Any>(2)
+                  launch(Dispatchers.IO) {
+                      for (s in sentences) {
+                          val item: Any = if (useEleven) try { fetch(s) } catch (_: Exception) { s } else s
+                          audio.send(item)
+                      }
+                      audio.close()
+                  }
+                  for (item in audio) {
+                      if (item is File) { play(item); item.delete() } else speakLocal(item as String)
+                  }
+              }
+
+              private fun fetch(text: String): File {
+                  val body = JSONObject().put("text", text).put("model_id", model)
+                      .toString().toRequestBody("application/json".toMediaType())
+                  val req = Request.Builder()
+                      .url("https://api.elevenlabs.io/v1/text-to-speech/$voiceId?output_format=mp3_22050_32")
+                      .header("xi-api-key", elKey).header("Accept", "audio/mpeg").post(body).build()
+                  http.newCall(req).execute().use { r ->
+                      if (!r.isSuccessful) error("ElevenLabs ${r.code}")
+                      val f = File(ctx.cacheDir, "aira_${counter++}.mp3")
+                      f.outputStream().use { o -> r.body!!.byteStream().copyTo(o) }
+                      return f
+                  }
+              }
+
+              private suspend fun play(f: File) = suspendCancellableCoroutine<Unit> { c ->
+                  val mp = MediaPlayer()
+                  mp.setDataSource(f.path)
+                  mp.setOnCompletionListener { it.release(); if (c.isActive) c.resume(Unit) }
+                  mp.setOnErrorListener { m, _, _ -> m.release(); if (c.isActive) c.resume(Unit); true }
+                  c.invokeOnCancellation { try { mp.release() } catch (_: Exception) {} }
+                  mp.prepare()
+                  mp.start()
+              }
+
+              private suspend fun speakLocal(text: String) = suspendCancellableCoroutine<Unit> { c ->
+                  tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                      override fun onStart(u: String?) {}
+                      override fun onDone(u: String?) { if (c.isActive) c.resume(Unit) }
+                      @Deprecated("Deprecated in Java")
+                      override fun onError(u: String?) { if (c.isActive) c.resume(Unit) }
+                  })
+                  val urdu = text.any { it in '\u0600'..'\u06FF' }
+                  tts?.language = if (urdu) Locale("ur", "PK") else Locale.US
+                  val r = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, UUID.randomUUID().toString())
+                  if (r != TextToSpeech.SUCCESS && c.isActive) c.resume(Unit)
+              }
+          }
+          AIRA_EOF
+          cat > app/src/main/res/values/strings.xml <<'AIRA_EOF'
+          <resources>
+              <string name="app_name">Aira</string>
+              <string name="acc_desc">Aira aapke kehne par apps kholti hai, type karti hai aur scroll karti hai.</string>
+          </resources>
+          AIRA_EOF
+          cat > app/src/main/res/xml/accessibility_config.xml <<'AIRA_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeAllMask"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows"
+              android:canRetrieveWindowContent="true"
+              android:canPerformGestures="true"
+              android:notificationTimeout="100"
+              android:description="@string/acc_desc" />
+          AIRA_EOF
+          cat > build.gradle.kts <<'AIRA_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          AIRA_EOF
+          cat > gradle.properties <<'AIRA_EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=true
+          kotlin.code.style=official
+          AIRA_EOF
+          cat > settings.gradle.kts <<'AIRA_EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "Aira"
+          include(":app")
+          AIRA_EOF
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Build APK
+        working-directory: aira_build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Aira-APK
+          path: aira_build/app/build/outputs/apk/debug/app-debug.apk
