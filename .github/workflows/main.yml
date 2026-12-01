@@ -432,7 +432,7 @@ jobs:
               var onChange: (() -> Unit)? = null
 
               fun set(m: Mode) { mode = m; ping() }
-              fun setHeard(t: String) { heard = t; reply = ""; ping() }
+              fun newHeard(t: String) { heard = t; reply = ""; ping() }
               fun appendReply(s: String) { reply = if (reply.isBlank()) s else "$reply $s"; ping() }
               fun ping() { h.post { onChange?.invoke() } }
           }
@@ -653,7 +653,7 @@ jobs:
               private fun handle(cmd: String) {
                   busy = true
                   rec?.destroy(); rec = null
-                  AiraBus.setHeard(cmd)
+                  AiraBus.newHeard(cmd)
                   AiraBus.set(Mode.THINKING)
                   job = scope.launch {
                       // 1) Reflex: chhote hukm foran, bina internet
