@@ -788,7 +788,7 @@ jobs:
           """.trimIndent())
 
               /** Buffer se poore jumle nikal kar out() ko deta hai. */
-              private fun flush(sb: StringBuilder, force: Boolean, out: (String) -> Unit) {
+              private fun flush(sb: StringBuilder, force: Boolean, emit: (String) -> Unit) {
                   var i = 0
                   var start = 0
                   while (i < sb.length) {
@@ -796,13 +796,13 @@ jobs:
                       val end = c in "!?؟۔।\n" || (c == '.' && i + 1 < sb.length && sb[i + 1].isWhitespace())
                       if (end) {
                           val s = sb.substring(start, i + 1).trim()
-                          if (s.isNotEmpty()) out(s)
+                          if (s.isNotEmpty()) emit(s)
                           start = i + 1
                       }
                       i++
                   }
                   sb.delete(0, start)
-                  if (force && sb.isNotBlank()) { out(sb.toString().trim()); sb.clear() }
+                  if (force && sb.isNotBlank()) { emit(sb.toString().trim()); sb.clear() }
               }
 
               private fun streamCall(onSentence: (String) -> Unit): Pair<JSONArray, String> {
@@ -1369,8 +1369,20 @@ jobs:
           gradle-version: "8.9"
       - name: Build APK
         working-directory: aira_build
-        run: gradle assembleDebug --no-daemon
+        run: |
+          set -o pipefail
+          gradle assembleDebug --no-daemon --console=plain 2>&1 | tee build.log
+      - name: Show errors (sirf fail hone par)
+        if: failure()
+        working-directory: aira_build
+        run: |
+          grep -E "^e: |error:|What went wrong|Execution failed|Could not|not found|Unresolved" -A2 build.log | head -30 | while IFS= read -r l; do echo "::error::$l"; done
+          echo "### Build errors" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          grep -E "^e: |error:|What went wrong|Execution failed|Could not|Unresolved" -A3 build.log | head -40 >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
+        if: success()
         with:
           name: Aira-APK
           path: aira_build/app/build/outputs/apk/debug/app-debug.apk
