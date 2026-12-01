@@ -611,7 +611,7 @@ jobs:
                           .putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (lang == "en") "en-US" else "ur-PK")
                       // Urdu + English dono: Urdu pehle, English saath (Android 13+ me recognizer dono ko consider karta hai)
                       if (lang == "mix" && Build.VERSION.SDK_INT >= 33)
-                          i.putExtra(RecognizerIntent.EXTRA_ADDITIONAL_LANGUAGES, arrayOf("en-US"))
+                          i.putExtra("android.speech.extra.ADDITIONAL_LANGUAGES", arrayOf("en-US"))
                       startListening(i)
                   }
               }
@@ -1376,10 +1376,10 @@ jobs:
         if: failure()
         working-directory: aira_build
         run: |
-          grep -E "^e: |error:|What went wrong|Execution failed|Could not|not found|Unresolved" -A2 build.log | head -30 | while IFS= read -r l; do echo "::error::$l"; done
-          echo "### Build errors" >> "$GITHUB_STEP_SUMMARY"
+          grep -E "^e: " build.log | sed 's#file:///home/runner/work/[^/]*/[^/]*/aira_build/app/src/main/java/com/aira/assistant/##' | head -9 | while IFS= read -r l; do echo "::error::$l"; done
+          echo "### Kotlin errors" >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
-          grep -E "^e: |error:|What went wrong|Execution failed|Could not|Unresolved" -A3 build.log | head -40 >> "$GITHUB_STEP_SUMMARY"
+          grep -E "^e: " build.log | sed 's#file:///home/runner/work/[^/]*/[^/]*/aira_build/app/src/main/java/com/aira/assistant/##' >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: success()
